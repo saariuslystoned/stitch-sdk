@@ -18,6 +18,7 @@ import {
   type FetchArtifactResult,
   type ScreenContentHandlerSpec,
 } from "./spec/content.js";
+import { cancelBody, fetchHttps, UnsafeUrlError } from "./safe-fetch.js";
 
 export class ScreenContentHandler implements ScreenContentHandlerSpec {
   async fetchArtifact(
@@ -37,8 +38,18 @@ export class ScreenContentHandler implements ScreenContentHandlerSpec {
     const { url, label } = parsed.data;
     let res: Response;
     try {
-      res = await fetch(url);
+      res = await fetchHttps(url);
     } catch (err) {
+      if (err instanceof UnsafeUrlError) {
+        return {
+          success: false,
+          error: {
+            code: "VALIDATION_ERROR",
+            message: `Failed to fetch ${label}: ${err.message}`,
+            recoverable: false,
+          },
+        };
+      }
       return {
         success: false,
         error: {
@@ -50,6 +61,7 @@ export class ScreenContentHandler implements ScreenContentHandlerSpec {
     }
 
     if (!res.ok) {
+      await cancelBody(res);
       return {
         success: false,
         error: {

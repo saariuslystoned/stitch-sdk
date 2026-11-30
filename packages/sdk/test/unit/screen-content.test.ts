@@ -70,7 +70,32 @@ describe("Screen content methods (0.4.0 bridge: readHtml/readImage fetch content
     const html = await cachedScreen().readHtml();
     expect(html).toBe("<html>real content</html>");
     expect(client.callTool).not.toHaveBeenCalled(); // URL from cache
-    expect(fetch).toHaveBeenCalledWith("https://files.example/s-1.html");
+    expect(fetch).toHaveBeenCalledWith(
+      "https://files.example/s-1.html",
+      expect.objectContaining({ redirect: "manual" }),
+    );
+  });
+
+  it("readHtml refuses an oversized body instead of buffering it", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: {
+          get: (name: string) =>
+            name.toLowerCase() === "content-length" ? "999999999999" : null,
+        },
+        text: () => Promise.resolve("<html>should-not-be-returned</html>"),
+        body: { cancel: vi.fn().mockResolvedValue(undefined) },
+      }),
+    );
+
+    const err = await cachedScreen()
+      .readHtml()
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StitchError);
+    expect((err as StitchError).code).toBe("VALIDATION_ERROR");
   });
 
   it("readImage returns the screenshot bytes", async () => {

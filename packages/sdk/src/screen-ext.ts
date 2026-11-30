@@ -30,6 +30,16 @@ import { StitchError } from "./spec/errors.js";
 import { EntityManager } from "./entity-manager.js";
 import type { ScreenContentSpec } from "./spec/content.js";
 import { ScreenContentHandler } from "./content-handler.js";
+import { readBounded, ResponseTooLargeError } from "./safe-fetch.js";
+
+function contentReadError(err: unknown): StitchError {
+  return new StitchError({
+    code:
+      err instanceof ResponseTooLargeError ? "VALIDATION_ERROR" : "NETWORK_ERROR",
+    message: err instanceof Error ? err.message : String(err),
+    recoverable: false,
+  });
+}
 
 export class Screen extends GeneratedScreen implements ScreenContentSpec {
   static [Symbol.hasInstance](instance: unknown): boolean {
@@ -81,7 +91,12 @@ export class Screen extends GeneratedScreen implements ScreenContentSpec {
         recoverable: result.error.recoverable,
       });
     }
-    return result.response.text();
+    try {
+      const bytes = await readBounded(result.response);
+      return new TextDecoder().decode(bytes);
+    } catch (err) {
+      throw contentReadError(err);
+    }
   }
 
   /**
@@ -102,7 +117,11 @@ export class Screen extends GeneratedScreen implements ScreenContentSpec {
         recoverable: result.error.recoverable,
       });
     }
-    return new Uint8Array(await result.response.arrayBuffer());
+    try {
+      return await readBounded(result.response);
+    } catch (err) {
+      throw contentReadError(err);
+    }
   }
 }
 

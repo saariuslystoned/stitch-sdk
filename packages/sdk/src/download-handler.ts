@@ -20,6 +20,11 @@ import type { AnyNode } from "domhandler";
 import type { StitchToolClientSpec } from "./spec/client.js";
 import { slugify } from "./slugify.js";
 import { classifyError } from "./spec/error-mapping.js";
+import {
+  cancelBody,
+  fetchHttps,
+  readBounded,
+} from "./safe-fetch.js";
 import { DownloadAssetsInputSchema } from "./spec/download.js";
 import type {
   DownloadAssetsSpec,
@@ -49,18 +54,34 @@ function isWithinOutput(parent: string, child: string): boolean {
   );
 }
 
-/** Atomically rename src → dest, falling back to copy+delete on EXDEV. */
+function errorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== "object" || !("code" in err)) return undefined;
+  const code = (err as { code?: unknown }).code;
+  return typeof code === "string" ? code : undefined;
+}
+
+/**
+ * Atomically rename src → dest. On EXDEV, copy onto a sibling temp in the
+ * destination directory and rename that into place so dest is never a
+ * partial file.
+ */
 async function atomicRename(src: string, dest: string): Promise<void> {
   try {
     await fs.rename(src, dest);
-  } catch (err: any) {
-    if (err?.code === "EXDEV") {
-      // Cross-device: tempDir and outputDir are on different filesystems.
-      await fs.copyFile(src, dest);
-      await fs.unlink(src);
-    } else {
-      throw err;
+  } catch (err: unknown) {
+    if (errorCode(err) !== "EXDEV") throw err;
+    const staging = path.join(
+      path.dirname(dest),
+      `.tmp-xdev-${crypto.randomBytes(8).toString("hex")}`,
+    );
+    try {
+      await fs.copyFile(src, staging);
+      await fs.rename(staging, dest);
+    } catch (copyErr) {
+      await fs.unlink(staging).catch(() => {});
+      throw copyErr;
     }
+    await fs.unlink(src).catch(() => {});
   }
 }
 
@@ -200,14 +221,36 @@ export class DownloadAssetsHandler implements DownloadAssetsSpec {
 
         // A non-OK response (e.g. expired signed URL → 403 body) must not
         // be saved as code.html and counted as a downloaded screen.
-        const htmlRes = await fetch(htmlUrl);
+        // One bad screen must not abort the rest of the batch.
+        let htmlRes: Response;
+        try {
+          if (typeof htmlUrl !== "string") {
+            throw new Error("HTML download URL is not a string");
+          }
+          htmlRes = await fetchHttps(htmlUrl);
+        } catch (error) {
+          warnings.push(
+            `HTML fetch failed for ${screenId}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          continue;
+        }
         if (!htmlRes.ok) {
+          await cancelBody(htmlRes);
           warnings.push(
             `HTML fetch failed for ${screenId}: HTTP ${htmlRes.status}`,
           );
           continue;
         }
-        const html = await htmlRes.text();
+        let html: string;
+        try {
+          html = new TextDecoder().decode(await readBounded(htmlRes));
+        } catch (error) {
+          await cancelBody(htmlRes);
+          warnings.push(
+            `HTML fetch failed for ${screenId}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          continue;
+        }
         const $ = cheerio.load(html);
 
         const assetTasks: (() => Promise<void>)[] = [];
@@ -264,14 +307,16 @@ export class DownloadAssetsHandler implements DownloadAssetsSpec {
         }
 
         const screenshotUrl = screen.screenshot?.downloadUrl;
-        if (screenshotUrl) {
+        if (typeof screenshotUrl === "string" && screenshotUrl) {
           try {
-            const screenshotRes = await fetch(screenshotUrl);
-            if (!screenshotRes.ok)
+            const screenshotRes = await fetchHttps(screenshotUrl);
+            if (!screenshotRes.ok) {
+              await cancelBody(screenshotRes);
               throw new Error(
                 `Screenshot fetch failed: ${screenshotRes.status}`,
               );
-            const screenshotBuffer = await screenshotRes.arrayBuffer();
+            }
+            const screenshotBuffer = await readBounded(screenshotRes);
             const screenshotPath = path.join(screenDir, "screen.png");
             const tempScreenshotFilename = `.tmp-screen-${crypto.randomBytes(8).toString("hex")}`;
             const tempScreenshotPath = path.join(
@@ -409,10 +454,12 @@ export class DownloadAssetsHandler implements DownloadAssetsSpec {
     resolvedTempDir: string,
     fileMode: number,
   ): Promise<void> {
-    const res = await fetch(url);
-    if (!res.ok)
+    const res = await fetchHttps(url);
+    if (!res.ok) {
+      await cancelBody(res);
       throw new Error(`Asset fetch failed: ${res.status} for ${url}`);
-    const buffer = await res.arrayBuffer();
+    }
+    const buffer = await readBounded(res);
 
     const urlObj = new URL(url);
     const decodedPath = decodeURIComponent(urlObj.pathname);
