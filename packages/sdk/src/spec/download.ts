@@ -33,8 +33,9 @@ export const DownloadAssetsInputSchema = z.object({
    * Defaults to outputDir. Override to use a RAM disk or OS temp dir.
    *
    * IMPORTANT: tempDir MUST be on the same filesystem as outputDir for
-   * fs.rename() to be atomic. Cross-device renames (EXDEV) will fall back
-   * to a copy-then-delete strategy automatically.
+   * fs.rename() to be atomic. Cross-device renames (EXDEV) copy onto a
+   * temporary file in the destination directory and then rename, so the
+   * final path is never a partial write.
    */
   tempDir: z.string().optional(),
   /**

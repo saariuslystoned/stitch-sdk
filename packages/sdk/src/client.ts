@@ -99,10 +99,34 @@ export function resolveConfigWithEnv(
  * see identical payloads (structuredContent first, then JSON-in-text)
  * and identical error behavior (isError → StitchError).
  */
+function textParts(content: unknown): Array<{ text?: string }> {
+  if (!Array.isArray(content)) return [];
+  const parts: Array<{ text?: string }> = [];
+  for (const entry of content) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as { type?: unknown; text?: unknown };
+    if (record.type === "text") {
+      parts.push({
+        text: typeof record.text === "string" ? record.text : "",
+      });
+    }
+  }
+  return parts;
+}
+
 export function parseToolResult<T>(result: any, name: string): T {
+  if (!result || typeof result !== "object") {
+    throw new StitchError({
+      code: "UNKNOWN_ERROR",
+      message: `Tool Call Failed [${name}]: malformed tool result`,
+      recoverable: false,
+      toolName: name,
+    });
+  }
+
   if (result.isError) {
-    const errorText = (result.content as any[])
-      .map((c: any) => (c.type === "text" ? c.text : ""))
+    const errorText = textParts(result.content)
+      .map((part) => part.text ?? "")
       .join("");
 
     const code = classifyError({ text: errorText });
@@ -119,10 +143,10 @@ export function parseToolResult<T>(result: any, name: string): T {
   const anyResult = result as any;
   if (anyResult.structuredContent) return anyResult.structuredContent as T;
 
-  const textContent = (result.content as any[]).find(
-    (c: any) => c.type === "text",
+  const textContent = textParts(result.content).find(
+    (part) => part.text !== undefined,
   );
-  if (textContent && textContent.type === "text") {
+  if (textContent && textContent.text !== undefined) {
     try {
       return JSON.parse(textContent.text) as T;
     } catch {
@@ -179,7 +203,33 @@ export function parseRetryAfter(
   return undefined;
 }
 
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+function clientClosedError(): StitchError {
+  return new StitchError({
+    code: "CLIENT_CLOSED",
+    message:
+      "This client is closed: client.close() was called; create a new StitchToolClient to make further calls.",
+    recoverable: false,
+  });
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === "AbortError" || err.name === "TimeoutError")
+  );
+}
+
+function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+  if (typeof timer === "object" && timer !== null && "unref" in timer) {
+    const unref = timer.unref;
+    if (typeof unref === "function") unref.call(timer);
+  }
+}
+
+type SleepWaiter = {
+  timer: ReturnType<typeof setTimeout>;
+  reject: (err: StitchError) => void;
+};
 
 /**
  * Normalize an error thrown from the MCP transport into a StitchError.
@@ -250,6 +300,11 @@ export class StitchToolClient implements StitchToolClientSpec {
   private isConnected: boolean = false;
   private isClosed: boolean = false;
   private connectPromise: Promise<void> | null = null;
+  /** Bumped on every connect attempt and on close, so a failure from a
+   * transport we already replaced cannot mark the new connection dead. */
+  private connectionGeneration = 0;
+  private sleepWaiters: SleepWaiter[] = [];
+  private httpAborts = new Set<AbortController>();
   private localVirtualTools: VirtualToolDefinition[] = [];
   public entities: EntityManager;
 
@@ -288,14 +343,51 @@ export class StitchToolClient implements StitchToolClientSpec {
    * this client is permanently unusable — create a new StitchToolClient.
    */
   private assertNotClosed(): void {
-    if (this.isClosed) {
-      throw new StitchError({
-        code: "CLIENT_CLOSED",
-        message:
-          "This client is closed: client.close() was called; create a new StitchToolClient to make further calls.",
-        recoverable: false,
-      });
+    if (this.isClosed) throw clientClosedError();
+  }
+
+  /** Backoff that close() can cancel. A cleared timer rejects CLIENT_CLOSED. */
+  private interruptibleSleep(ms: number): Promise<void> {
+    this.assertNotClosed();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.sleepWaiters = this.sleepWaiters.filter((w) => w.timer !== timer);
+        if (this.isClosed) {
+          reject(clientClosedError());
+          return;
+        }
+        resolve();
+      }, ms);
+      this.sleepWaiters.push({ timer, reject });
+    });
+  }
+
+  private rejectSleepers(): void {
+    const waiters = this.sleepWaiters;
+    this.sleepWaiters = [];
+    for (const waiter of waiters) {
+      clearTimeout(waiter.timer);
+      waiter.reject(clientClosedError());
     }
+  }
+
+  private beginHttp(): { signal: AbortSignal; done: () => void } {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.config.timeout);
+    unrefTimer(timer);
+    this.httpAborts.add(controller);
+    return {
+      signal: controller.signal,
+      done: () => {
+        clearTimeout(timer);
+        this.httpAborts.delete(controller);
+      },
+    };
+  }
+
+  private abortHttp(): void {
+    for (const controller of this.httpAborts) controller.abort();
+    this.httpAborts.clear();
   }
 
   /**
@@ -329,14 +421,34 @@ export class StitchToolClient implements StitchToolClientSpec {
     }
   }
 
+  private async retireTransport(transport: StreamableHTTPClientTransport) {
+    if (this.transport === transport) this.transport = null;
+    this.isConnected = false;
+    await transport.close().catch(() => {});
+  }
+
   private async doConnect() {
-    // Reconnect path: tear down any previous transport BEFORE creating a
-    // new one, so failed/stale connections never leave dangling sockets.
-    if (this.transport) {
-      await this.transport.close().catch(() => {});
+    // A new generation invalidates RPCs still in flight on the old transport.
+    const generation = ++this.connectionGeneration;
+
+    // Reconnect path: detach the previous transport BEFORE awaiting its
+    // close, so close() cannot observe it and then null a replacement
+    // created while that close was in flight.
+    const stale = this.transport;
+    if (stale) {
       this.transport = null;
+      await stale.close().catch(() => {});
+      if (this.isClosed || generation !== this.connectionGeneration) {
+        this.isConnected = false;
+        return;
+      }
       // The old Client is bound to the closed transport — recreate it.
       this.client = this.createMcpClient();
+    }
+
+    if (this.isClosed || generation !== this.connectionGeneration) {
+      this.isConnected = false;
+      return;
     }
 
     debugLog("lifecycle", "connecting", { baseUrl: this.config.baseUrl });
@@ -355,28 +467,46 @@ export class StitchToolClient implements StitchToolClientSpec {
     }
 
     // Create transport with auth headers injected per-instance (no global fetch mutation)
-    this.transport = new StreamableHTTPClientTransport(url, {
+    const transport = new StreamableHTTPClientTransport(url, {
       requestInit: {
         headers: this.buildAuthHeaders(),
       },
     });
+    this.transport = transport;
 
-    this.transport.onerror = (err) => {
+    transport.onerror = (err) => {
       // debugLog only — the transport error object may embed request info
       // (headers); log err.message exclusively so credentials can't leak.
       debugLog("transport", "transport error", {
         message: err instanceof Error ? err.message : String(err),
       });
-      this.isConnected = false;
+      // Ignore errors from a transport this client has already replaced.
+      if (this.transport === transport) this.isConnected = false;
     };
 
-    await this.client.connect(this.transport);
-    // If close() ran while we were awaiting connect, it already tore down
-    // (and nulled) the transport — just bail. Do NOT resurrect isConnected,
-    // and do NOT touch this.transport (dereferencing the now-null transport
-    // here threw a TypeError that close()'s teardown was meant to avoid).
-    if (this.isClosed) {
-      this.isConnected = false;
+    try {
+      await this.client.connect(transport);
+    } catch (err) {
+      // close() during connect rejects the handshake. Swallow that so
+      // connect() resolves cleanly instead of surfacing a TypeError, and
+      // always close the transport we just created.
+      if (
+        this.isClosed ||
+        this.transport !== transport ||
+        generation !== this.connectionGeneration
+      ) {
+        await this.retireTransport(transport);
+        return;
+      }
+      throw err;
+    }
+
+    if (
+      this.isClosed ||
+      this.transport !== transport ||
+      generation !== this.connectionGeneration
+    ) {
+      await this.retireTransport(transport);
       return;
     }
     this.isConnected = true;
@@ -409,7 +539,10 @@ export class StitchToolClient implements StitchToolClientSpec {
     const maxAttempts = retry ? retry.attempts : 1;
 
     for (let attempt = 0; ; attempt++) {
+      this.assertNotClosed();
       if (!this.isConnected) await this.connect();
+      this.assertNotClosed();
+      const generation = this.connectionGeneration;
       try {
         const result = await this.client.callTool(
           { name, arguments: args },
@@ -421,9 +554,15 @@ export class StitchToolClient implements StitchToolClientSpec {
         // Normalize transport HTTP / network errors first, so a real 429 or
         // transient socket reset is classified and retry-eligible.
         const err = normalizeTransportError(rawErr, name);
-        if (err instanceof StitchError && err.code === "NETWORK_ERROR") {
+        // Only the transport this attempt used may be marked dead. Nulling
+        // connectPromise here used to let a sibling call start a second
+        // doConnect and leak the first socket.
+        if (
+          err instanceof StitchError &&
+          err.code === "NETWORK_ERROR" &&
+          generation === this.connectionGeneration
+        ) {
           this.isConnected = false;
-          this.connectPromise = null;
         }
         const isRetryable =
           retry !== null &&
@@ -431,14 +570,26 @@ export class StitchToolClient implements StitchToolClientSpec {
           (err.code === "RATE_LIMITED" ||
             err.code === "SERVICE_UNAVAILABLE" ||
             err.code === "NETWORK_ERROR");
-        if (!isRetryable || attempt >= maxAttempts - 1) throw err;
+        if (
+          retry === null ||
+          !(err instanceof StitchError) ||
+          !isRetryable ||
+          attempt >= maxAttempts - 1
+        ) {
+          throw err;
+        }
         debugLog("retry", `${err.code} on ${name}; backing off`, {
           attempt: attempt + 1,
           maxAttempts,
         });
         const backoffMs = computeBackoffMs(attempt, retry.baseMs, retry.maxMs);
-        const delayMs = Math.max(backoffMs, err.retryAfter ?? 0);
-        await sleep(delayMs);
+        // Retry-After is honored, but never past the configured cap, and
+        // close() cancels the wait.
+        const delayMs = Math.min(
+          retry.maxMs,
+          Math.max(backoffMs, err.retryAfter ?? 0),
+        );
+        await this.interruptibleSleep(delayMs);
       }
     }
   }
@@ -456,6 +607,7 @@ export class StitchToolClient implements StitchToolClientSpec {
   async callToolRaw(name: string, args: Record<string, any>): Promise<any> {
     this.assertNotClosed();
     if (!this.isConnected) await this.connect();
+    this.assertNotClosed();
 
     // Log arg KEYS only — prompt/content values may be sensitive.
     debugLog("tool", `callToolRaw ${name}`, { argKeys: Object.keys(args) });
@@ -480,30 +632,47 @@ export class StitchToolClient implements StitchToolClientSpec {
   async httpPost<T>(path: string, body: unknown): Promise<T> {
     this.assertNotClosed();
     const url = `${this.config.baseUrl.replace(/\/mcp$/, "").replace(/\/$/, "")}/v1/${path}`;
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        ...this.buildAuthHeaders(),
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-    });
-
-    // NO retry here: httpPost is used exclusively for mutating REST
-    // endpoints (BatchCreateScreens uploads). Auto-retrying a mutation
-    // risks duplicate server-side writes — the D6 idempotent-reads-only
-    // rule means retry lives in callTool, gated on get_*/list_* names.
-    if (!response.ok) {
-      const text = await response.text().catch(() => "");
-      const code = classifyError({ status: response.status, text });
-      throw new StitchError({
-        code,
-        message: `HTTP ${response.status}: ${text || response.statusText}`,
-        recoverable: isRecoverable(code),
+    const http = this.beginHttp();
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {
+          ...this.buildAuthHeaders(),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+        signal: http.signal,
       });
-    }
 
-    return response.json() as Promise<T>;
+      // NO retry here: httpPost is used exclusively for mutating REST
+      // endpoints (BatchCreateScreens uploads). Auto-retrying a mutation
+      // risks duplicate server-side writes — the D6 idempotent-reads-only
+      // rule means retry lives in callTool, gated on get_*/list_* names.
+      if (!response.ok) {
+        const text = await response.text().catch(() => "");
+        const code = classifyError({ status: response.status, text });
+        throw new StitchError({
+          code,
+          message: `HTTP ${response.status}: ${text || response.statusText}`,
+          recoverable: isRecoverable(code),
+        });
+      }
+
+      return (await response.json()) as T;
+    } catch (err) {
+      if (err instanceof StitchError) throw err;
+      if (this.isClosed) throw clientClosedError();
+      if (isAbortError(err)) {
+        throw new StitchError({
+          code: "NETWORK_ERROR",
+          message: `HTTP request timed out after ${this.config.timeout}ms`,
+          recoverable: true,
+        });
+      }
+      throw err;
+    } finally {
+      http.done();
+    }
   }
 
   /**
@@ -524,6 +693,7 @@ export class StitchToolClient implements StitchToolClientSpec {
   async listToolsRaw(): Promise<{ tools: Tool[] }> {
     this.assertNotClosed();
     if (!this.isConnected) await this.connect();
+    this.assertNotClosed();
 
     const remoteTools = await (this.client as any).request(
       { method: "tools/list", params: {} },
@@ -560,11 +730,17 @@ export class StitchToolClient implements StitchToolClientSpec {
     if (this.isClosed) return;
     this.isClosed = true;
     this.isConnected = false;
+    this.connectionGeneration++;
     this.connectPromise = null;
+    this.rejectSleepers();
+    this.abortHttp();
     debugLog("lifecycle", "close() called — client is now terminal");
-    if (this.transport) {
-      await this.transport.close().catch(() => {});
-      this.transport = null;
+    // Detach before awaiting so an in-flight doConnect cannot have its
+    // replacement transport nulled by this close.
+    const transport = this.transport;
+    this.transport = null;
+    if (transport) {
+      await transport.close().catch(() => {});
     }
   }
 }

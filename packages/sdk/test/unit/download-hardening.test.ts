@@ -19,6 +19,7 @@
  */
 
 import { describe, it, expect, vi } from "vitest";
+import * as path from "node:path";
 import {
   DownloadAssetsHandler,
   runWithConcurrency,
@@ -347,6 +348,256 @@ describe("DownloadAssetsHandler path traversal (C1)", () => {
       expect(result.downloadedScreens).toHaveLength(1);
     }
     expect(fs.mkdir).toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+});
+
+describe("DownloadAssetsHandler fetch guards", () => {
+  it("does not fetch a non-HTTPS HTML download URL", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const client = clientWithScreens([
+      {
+        id: "s1",
+        name: "projects/p1/screens/s1",
+        htmlCode: { downloadUrl: "http://127.0.0.1/latest/meta-data" },
+      },
+    ]);
+
+    const handler = new DownloadAssetsHandler(client);
+    const result = await handler.execute({
+      projectId: "p1",
+      outputDir: "/tmp/out",
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.downloadedScreens).toHaveLength(0);
+      expect(result.warnings?.join(" ")).toMatch(/HTTPS|https/);
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it("does not follow an HTML redirect onto a non-HTTPS URL", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        calls.push(String(url));
+        const redirect = init?.redirect ?? "follow";
+        if (redirect === "follow") {
+          calls.push("http://169.254.169.254/latest/meta-data");
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            text: () => Promise.resolve("secret-metadata"),
+          });
+        }
+        return Promise.resolve({
+          ok: false,
+          status: 302,
+          headers: {
+            get: (name: string) =>
+              name.toLowerCase() === "location"
+                ? "http://169.254.169.254/latest/meta-data"
+                : null,
+          },
+          body: { cancel: vi.fn().mockResolvedValue(undefined) },
+        });
+      }),
+    );
+    const client = clientWithScreens([
+      {
+        id: "s1",
+        name: "projects/p1/screens/s1",
+        htmlCode: { downloadUrl: "https://files.example/signed" },
+      },
+    ]);
+
+    const handler = new DownloadAssetsHandler(client);
+    const result = await handler.execute({
+      projectId: "p1",
+      outputDir: "/tmp/out",
+    });
+
+    expect(calls).not.toContain("http://169.254.169.254/latest/meta-data");
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.downloadedScreens).toHaveLength(0);
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it("follows an HTTPS redirect and saves the final HTML", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (
+          url === "https://signed.example/start" &&
+          init?.redirect === "manual"
+        ) {
+          return Promise.resolve({
+            ok: false,
+            status: 302,
+            headers: {
+              get: (name: string) =>
+                name.toLowerCase() === "location"
+                  ? "https://cdn.example/file.html"
+                  : null,
+            },
+            body: { cancel: vi.fn().mockResolvedValue(undefined) },
+          });
+        }
+        if (url === "https://cdn.example/file.html") {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            text: () => Promise.resolve("<html>ok</html>"),
+          });
+        }
+        return Promise.resolve({ ok: false, status: 500 });
+      }),
+    );
+    const client = clientWithScreens([
+      {
+        id: "s1",
+        name: "projects/p1/screens/s1",
+        title: "Home",
+        htmlCode: { downloadUrl: "https://signed.example/start" },
+      },
+    ]);
+
+    const handler = new DownloadAssetsHandler(client);
+    const result = await handler.execute({
+      projectId: "p1",
+      outputDir: "/tmp/out",
+    });
+
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.downloadedScreens).toHaveLength(1);
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it("refuses an HTML body whose content-length exceeds the cap and does not write it", async () => {
+    const fs = await import("node:fs/promises");
+    vi.mocked(fs.writeFile).mockClear();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: {
+          get: (name: string) =>
+            name.toLowerCase() === "content-length" ? "999999999999" : null,
+        },
+        text: () => Promise.resolve("<html>tiny</html>"),
+        body: { cancel: vi.fn().mockResolvedValue(undefined) },
+      }),
+    );
+    const client = clientWithScreens([
+      {
+        id: "s1",
+        name: "projects/p1/screens/s1",
+        htmlCode: { downloadUrl: "https://files.example/huge.html" },
+      },
+    ]);
+
+    const handler = new DownloadAssetsHandler(client);
+    const result = await handler.execute({
+      projectId: "p1",
+      outputDir: "/tmp/out",
+    });
+
+    expect(fs.writeFile).not.toHaveBeenCalled();
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.downloadedScreens).toHaveLength(0);
+      expect(result.warnings?.join(" ")).toMatch(/limit|exceed/i);
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it("cancels a non-OK HTML body instead of leaving it open", async () => {
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 403,
+        body: { cancel },
+      }),
+    );
+    const client = clientWithScreens([
+      {
+        id: "s1",
+        name: "projects/p1/screens/s1",
+        htmlCode: { downloadUrl: "https://files.example/expired.html" },
+      },
+    ]);
+
+    const handler = new DownloadAssetsHandler(client);
+    const result = await handler.execute({
+      projectId: "p1",
+      outputDir: "/tmp/out",
+    });
+
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.downloadedScreens).toHaveLength(0);
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it("publishes an EXDEV fallback by renaming inside the destination directory", async () => {
+    const fs = await import("node:fs/promises");
+    vi.mocked(fs.writeFile).mockClear();
+    vi.mocked(fs.rename).mockReset();
+    vi.mocked(fs.rename).mockImplementation(async (src) => {
+      if (!String(src).includes(".tmp-xdev-")) {
+        throw Object.assign(new Error("cross-device link"), { code: "EXDEV" });
+      }
+    });
+    const copyFile = vi
+      .spyOn(fs, "copyFile")
+      .mockResolvedValue(undefined);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        text: () => Promise.resolve("<html>ok</html>"),
+      }),
+    );
+    const client = clientWithScreens([
+      {
+        id: "s1",
+        name: "projects/p1/screens/s1",
+        title: "Home",
+        htmlCode: { downloadUrl: "https://files.example/s1.html" },
+      },
+    ]);
+
+    const handler = new DownloadAssetsHandler(client);
+    const result = await handler.execute({
+      projectId: "p1",
+      outputDir: "/tmp/out",
+    });
+
+    expect(result.success).toBe(true);
+    expect(copyFile).toHaveBeenCalled();
+    const copyDest = String(copyFile.mock.calls[0]?.[1]);
+    expect(path.basename(copyDest)).toMatch(/^\.tmp-xdev-/);
+    expect(path.dirname(copyDest)).toBe(
+      path.dirname("/tmp/out/home/code.html"),
+    );
+    copyFile.mockRestore();
+    vi.mocked(fs.rename).mockReset();
+    vi.mocked(fs.rename).mockResolvedValue(undefined);
     vi.unstubAllGlobals();
   });
 });
